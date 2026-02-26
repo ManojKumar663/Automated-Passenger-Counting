@@ -10,6 +10,10 @@ import cv2
 import time
 import hailo
 import logging
+import mysql.connector
+import threading
+import requests
+from datetime import datetime
 from enum import IntEnum
 import supervision as sv
 from hailo_rpi_common import (
@@ -20,6 +24,14 @@ from hailo_rpi_common import (
     GStreamerApp,
     app_callback_class,
 )
+
+DB_CONFIG = {
+    "host": "localhost",   # use this instead of localhost
+    "user": "root",
+    "password": "aum123",
+    "database": "apc_db",
+    #"port": 3306
+}
 
 # User-defined class to be used in the callback function
 class user_app_callback_class(app_callback_class):
@@ -55,17 +67,19 @@ class Config:
         self.frame_resize_width = 240
         self.frame_resize_height = 680
         self.cross_over_line = 50 #percent
-        self.cross_over_gap = 8   #percent
+        self.cross_over_gap = 20   #percent
+    
 
     def to_dict(self):
         # Return a dictionary containing all attributes and their values
         return {attr: getattr(self, attr) for attr in dir(self) if not callable(getattr(self, attr)) and not attr.startswith("__")}
+        
 
 class Counts:
     def __init__(self):
-        self.totalin = 15
+        self.totalin = 0
         self.totalout = 0
-        self.onboard = 15
+        self.onboard = 0
         self.oncam = 0
 
     def to_dict(self):
@@ -170,8 +184,9 @@ def app_callback(pad, info, user_data):
                     update_object_counts(boxes[i], object_ref, config, system_timestamp)
     counts.oncam = n
     remove_old_objects(object_list, system_timestamp, counts, config)
-    counts.onboard = counts.totalin - counts.totalout
-    #counts.onboard = 13
+    counts.onboard = max(0,counts.totalin - counts.totalout)
+    #counts.onboard = (counts.totalin - counts.totalout)
+    #counts.onboard = 11
     logging.info(counts.to_dict())
     textoverlay = app.pipeline.get_by_name("hailo_text")
     textoverlay.set_property('text', f'OUT: {counts.totalout}   |   In: {counts.totalin}\n Total:{counts.onboard}')
@@ -243,21 +258,58 @@ def remove_old_objects(object_list, system_timestamp, counts, config):
                 obj.notinframecount += 1
                 
                 
+def insertToDB(object_id, event_type):
+    conn = None
+    cursor = None
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+        cursor = conn.cursor()
+
+        query = """
+        INSERT INTO events (timestamp, object_id, event_type, sent_to_server)
+        VALUES (NOW(), %s, %s, FALSE)
+        """
+
+        cursor.execute(query, (int(object_id), event_type))
+        conn.commit()
+
+    except Exception as e:
+        logging.error(f"DB Insert Error: {e}")
+
+    finally:
+        if cursor:
+            cursor.close()
+        if conn:
+            conn.close()
+                
 def update_inout_counts(obj, object_list, counts, config, system_timestamp):
 
-    # Moving UP (Bottom → Top)
+    event_type = None
+
+    # Moving UP (Bottom ? Top)
     if obj.firstarea == Area.BOTTOM and obj.lastarea == Area.TOP:
         if config.indirection == Direction.BOTTOM_TO_TOP:
             counts.totalin += 1
+            event_type = "entry"
         else:
             counts.totalout += 1
+            event_type = "exit"
 
-    # Moving DOWN (Top → Bottom)
+    # Moving DOWN (Top ? Bottom)
     elif obj.firstarea == Area.TOP and obj.lastarea == Area.BOTTOM:
         if config.indirection == Direction.TOP_TO_BOTTOM:
             counts.totalin += 1
+            event_type = "entry"
         else:
             counts.totalout += 1
+            event_type = "exit"
+
+    if event_type:
+        print("CROSS DETECTED:", obj.id, obj.firstarea, obj.lastarea)
+        print("EVENT TYPE:", event_type)
+        insertToDB(obj.id, event_type)
+        logging.info(f"Inserted {event_type} for ID {obj.id}")
+        
 
 # User GStreamer Application
 class GStreamerDetectionApp(GStreamerApp):
@@ -399,6 +451,86 @@ class GStreamerDetectionApp(GStreamerApp):
         )'''
         print(pipeline_string)
         return pipeline_string
+        
+def push_data_to_server():
+    try:
+        conn = mysql.connector.connect(**DB_CONFIG)
+
+        # --- STEP 1: READ UNSENT EVENTS ---
+        read_cursor = conn.cursor(dictionary=True)
+
+        read_cursor.execute("""
+            SELECT id, timestamp, event_type
+            FROM events
+            WHERE sent_to_server = FALSE
+            ORDER BY timestamp ASC
+        """)
+        rows = read_cursor.fetchall()
+
+        if not rows:
+            print("No new events to send.")
+            read_cursor.close()
+            conn.close()
+            return
+
+        first_timestamp = rows[0]["timestamp"]
+        entered = sum(1 for r in rows if r["event_type"] == "entry")
+        exited = sum(1 for r in rows if r["event_type"] == "exit")
+
+        payload = {
+            "timestamp": str(first_timestamp),
+            "entered": entered,
+            "exited": exited
+        }
+
+        print("Sending:", payload)
+
+        response = requests.post(
+            "http://192.168.10.127:5000/apc",
+            json=payload,
+            timeout=5
+        )
+
+        print("Server response:", response.status_code)
+
+        if response.status_code == 200:
+
+            ids = [r["id"] for r in rows]
+            print("IDs to update:", ids)
+
+            # --- STEP 2: USE NEW CURSOR FOR UPDATE ---
+            update_cursor = conn.cursor()
+
+            format_strings = ','.join(['%s'] * len(ids))
+            update_query = f"""
+                UPDATE events
+                SET sent_to_server = TRUE
+                WHERE id IN ({format_strings})
+            """
+
+            update_cursor.execute(update_query, tuple(ids))
+            conn.commit()
+
+            print("Rows marked as sent.")
+
+            update_cursor.close()
+
+        read_cursor.close()
+        conn.close()
+
+    except Exception as e:
+        print("Push error:", e)
+
+def background_sync_thread():
+    while True:
+        print("Sync thread running...")
+        try:
+            push_data_to_server()
+            time.sleep(30)
+        except Exception as e:
+            logging.error(f"Thread crash prevented: {e}")
+            time.sleep(5)
+
 
 if __name__ == "__main__":
     user_data = user_app_callback_class()
@@ -408,8 +540,6 @@ if __name__ == "__main__":
     config = Config()
     setup_logging(config)
     counts = Counts()
-    counts.onboard = 15
-    counts.toatalin = 15
     object_list = ObjectList()
     w = config.frame_resize_width
     h = config.frame_resize_height
@@ -445,6 +575,18 @@ if __name__ == "__main__":
         default=None,
         help="Path to custom labels JSON file",
     )
+    parser.add_argument("--initial-totalin", type=int, default=0)
+    parser.add_argument("--initial-totalout", type=int, default=0)
+    parser.add_argument("--initial-onboard", type=int, default=0)
+
     args = parser.parse_args()
+    
+    counts.totalin = args.initial_totalin
+    counts.totalout = args.initial_totalout
+    counts.onboard = args.initial_onboard
+    
+    threading.Thread(target=background_sync_thread, daemon=True).start()
+    
+    
     app = GStreamerDetectionApp(args, user_data)
     app.run()
